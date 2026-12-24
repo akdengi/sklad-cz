@@ -2,10 +2,12 @@ import hashlib
 import io
 import os
 import string
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from flask import Blueprint, request, send_file, abort, jsonify
+from flask import Blueprint, request, send_file, abort, jsonify, make_response
 from reportlab.lib.units import mm as mm_unit
+from reportlab.pdfbase import pdfdoc
 from reportlab.pdfgen import canvas
 from reportlab.graphics import renderPDF
 
@@ -46,6 +48,42 @@ def get_cz_code(sku, unit_num):
     return f"01{sku.gtin14}21{serial}"
 
 
+def _bad_request(msg):
+    abort(make_response(msg, 400, {"Content-Type": "text/plain; charset=utf-8"}))
+
+
+def _parse_numbers(value):
+    try:
+        numbers = parse_range(value)
+    except ValueError:
+        _bad_request("Неверный формат номеров. Пример: #1, #3-#7")
+    if not numbers:
+        _bad_request("Не указаны номера единиц")
+    return numbers
+
+
+def _label_items():
+    """Список (SKU, номер единицы) для печати с учётом числа копий.
+
+    ids — выбранные единицы, возможно разных SKU; иначе sku_id + range.
+    """
+    copies = max(1, request.args.get("copies", 1, type=int))
+    if request.args.get("ids"):
+        from app.models import Unit
+        ids = sorted(set(_parse_numbers(request.args["ids"])))
+        units = []
+        for i in range(0, len(ids), 500):
+            units += Unit.query.filter(Unit.id.in_(ids[i:i + 500])).all()
+        if not units:
+            _bad_request("Выбранные единицы не найдены")
+        units.sort(key=lambda u: (u.sku_id, u.id))
+        items = [(u.sku, u.id) for u in units]
+    else:
+        sku = SKU.query.get_or_404(request.args.get("sku_id", 0, type=int))
+        items = [(sku, n) for n in _parse_numbers(request.args.get("range", "1-1"))]
+    return [item for item in items for _ in range(copies)]
+
+
 @labels_bp.route("/sizes", methods=["GET"])
 def get_sizes():
     return jsonify({"sizes": LABEL_SIZES, "layouts": LAYOUTS})
@@ -84,6 +122,18 @@ def _make_dm_image(cz_code):
     image.convert('1').save(buf, format='PNG')
     buf.seek(0)
     return ImageReader(buf)
+
+
+def _make_dm_images(cz_codes):
+    """DataMatrix для уникальных кодов: {код: картинка}.
+
+    Каждый код — отдельный запуск Ghostscript (секунды), поэтому параллельно.
+    """
+    codes = list(set(cz_codes))
+    if not codes:
+        return {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(zip(codes, pool.map(_make_dm_image, codes)))
 
 
 def _wrap_text(c, text, max_width, font_name, font_size):
@@ -133,19 +183,11 @@ def _draw_ean(c, ean13, x, y, width_mm, height_mm):
 
 @labels_bp.route("/pdf", methods=["GET"])
 def labels_pdf():
-    sku_id = int(request.args.get("sku_id", 0))
-    range_str = request.args.get("range", "1-1")
-    copies = int(request.args.get("copies", 1))
     size_key = request.args.get("size", "50x50")
     layout = request.args.get("layout", "full")
-    sku = SKU.query.get_or_404(sku_id)
-    numbers = parse_range(range_str)
-    if copies > 1:
-        expanded = []
-        for n in numbers:
-            for _ in range(copies):
-                expanded.append(n)
-        numbers = expanded
+    items = _label_items()
+    first_sku, first_n = items[0]
+    title = first_sku.name if len({sku.id for sku, _ in items}) == 1 else "разные товары"
 
     w_mm, h_mm = LABEL_SIZES.get(size_key, (50, 50))
     pad = 2 * mm_unit if w_mm > h_mm else 0
@@ -156,15 +198,25 @@ def labels_pdf():
 
     font_ok = _load_font()
 
-    first_cz = get_cz_code(sku, numbers[0]) if numbers else ""
+    first_cz = get_cz_code(first_sku, first_n)
     short_code = first_cz.split(GS)[0].replace(FNC1, "") if GS in first_cz or FNC1 in first_cz else first_cz[:20]
 
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(w, h))
-    c.setTitle(f"Этикетки {sku.name}")
+    c.setTitle(f"Этикетки {title}")
+    # print=1 — PDF открывается прямо во вкладке и сам вызывает диалог печати
+    auto_print = request.args.get("print") == "1"
+    if auto_print:
+        c._doc.Catalog.OpenAction = pdfdoc.PDFDictionary({
+            "S": pdfdoc.PDFName("JavaScript"),
+            "JS": pdfdoc.PDFString("this.print(true);"),
+        })
 
-    for idx, n in enumerate(numbers):
-        cz = get_cz_code(sku, n) if sku.has_marking else ""
+    cz_codes = {(sku.id, n): get_cz_code(sku, n) for sku, n in items if sku.has_marking}
+    dm_images = _make_dm_images(cz_codes.values())
+
+    for sku, n in items:
+        cz = cz_codes.get((sku.id, n), "")
 
         # Товар без маркировки — этикетка без КМ, только текст + штрихкод
         if not sku.has_marking:
@@ -221,7 +273,7 @@ def labels_pdf():
             continue
 
         if layout == "km_only":
-            dm_img = _make_dm_image(cz)
+            dm_img = dm_images[cz]
             if is_horizontal:
                 dm_sz = min(h_mm * 0.92, (w_mm - 4) * 0.48) * mm_unit
                 dm_x = pad
@@ -233,7 +285,7 @@ def labels_pdf():
             c.drawImage(dm_img, dm_x, dm_y, width=dm_sz, height=dm_sz, mask='auto')
 
         elif layout == "barcode_only":
-            dm_img = _make_dm_image(cz)
+            dm_img = dm_images[cz]
             if is_horizontal:
                 left_w = (w_mm - 4) * 0.5
                 dm_sz = min(h_mm * 0.95, left_w * 0.98) * mm_unit
@@ -259,7 +311,7 @@ def labels_pdf():
                 c.drawImage(dm_img, (w - dm_sz) / 2, dm_y, width=dm_sz, height=dm_sz, mask='auto')
 
         else:
-            dm_img = _make_dm_image(cz)
+            dm_img = dm_images[cz]
             if is_horizontal:
                 left_w = (w_mm - 4) * 0.5
                 dm_sz = min(h_mm * 0.95, left_w * 0.98) * mm_unit
@@ -307,7 +359,6 @@ def labels_pdf():
                     _draw_ean(c, sku.ean13, text_x, ean_y, right_w - 2, ean_h_mm)
 
             else:
-                dm_img = _make_dm_image(cz)
                 margin = 3 * mm_unit
 
                 dm_sz = min(w_mm - 6, h_mm * 0.55) * mm_unit
@@ -345,26 +396,18 @@ def labels_pdf():
 
     c.save()
     buf.seek(0)
-    return send_file(buf, mimetype="application/pdf", as_attachment=True,
+    return send_file(buf, mimetype="application/pdf", as_attachment=not auto_print,
                      download_name=f"{short_code}_{size_key}.pdf")
 
 
 @labels_bp.route("/print", methods=["GET"])
 def labels_print():
-    sku_id = int(request.args.get("sku_id", 0))
-    range_str = request.args.get("range", "1-1")
-    copies = int(request.args.get("copies", 1))
     fmt = request.args.get("format", "zpl")
     size_key = request.args.get("size", "50x50")
     layout = request.args.get("layout", "full")
-    sku = SKU.query.get_or_404(sku_id)
-    numbers = parse_range(range_str)
-    if copies > 1:
-        expanded = []
-        for n in numbers:
-            for _ in range(copies):
-                expanded.append(n)
-        numbers = expanded
+    items = _label_items()
+    first_sku, first_n = items[0]
+    title = first_sku.name if len({sku.id for sku, _ in items}) == 1 else "разные товары"
 
     w_mm, h_mm = LABEL_SIZES.get(size_key, (50, 50))
     is_horizontal = w_mm > h_mm
@@ -376,7 +419,7 @@ def labels_print():
         pw = int(w_mm * 8)
         pl = int(h_mm * 8)
         dm_size_zpl = int(min(w_mm, h_mm) * 3)
-        for n in numbers:
+        for sku, n in items:
             cz = get_cz_code(sku, n) if sku.has_marking else ""
             lines.append("^XA")
             lines.append(f"^PW{pw}^LL{pl}")
@@ -439,7 +482,7 @@ def labels_print():
             lines.append(f"^FO20,{pl - 20}^A0N,14,14^FD#{n}^FS")
             lines.append("^XZ")
         content = "\n".join(lines)
-        fname = f"labels_{sku.name}_{size_key}.zprn"
+        fname = f"labels_{title}_{size_key}.zprn"
     else:
         lines.append(f"SIZE {w_mm} mm,{h_mm} mm")
         lines.append("GAP 3 mm,0 mm")
@@ -452,7 +495,7 @@ def labels_print():
         lines.append("SET TEAR ON")
         lines.append("CODEPAGE UTF-8")
         lines.append("")
-        for n in numbers:
+        for sku, n in items:
             cz = get_cz_code(sku, n) if sku.has_marking else ""
             lines.append("CLS")
 
@@ -523,7 +566,7 @@ def labels_print():
             lines.append(f'TEXT 10,{h_mm - 10},"4",0,1,1,"#{n}"')
             lines.append("PRINT 1")
         content = "\n".join(lines)
-        fname = f"labels_{sku.name}_{size_key}.tspl"
+        fname = f"labels_{title}_{size_key}.tspl"
 
     buf = io.BytesIO(content.encode("utf-8"))
     return send_file(buf, mimetype="text/plain", as_attachment=True, download_name=fname)

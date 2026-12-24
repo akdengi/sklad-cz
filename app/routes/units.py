@@ -747,7 +747,7 @@ def write_off_unit(uid):
 
 @units_bp.route("/sell-no-marking", methods=["POST"])
 def sell_no_marking():
-    """Продажа товара без маркировки по GTIN/EAN13 или SKU ID."""
+    """Продажа товара без маркировки по ID единицы, GTIN/EAN13 или SKU ID."""
     data = request.json or {}
     ean13 = (data.get("ean13") or "").strip()
     sku_id = data.get("sku_id")
@@ -755,8 +755,18 @@ def sell_no_marking():
     order_number = (data.get("order_number") or "").strip() or None
     disposal_price = data.get("disposal_price")
 
+    unit_id = data.get("unit_id")
+
     sku = None
-    if sku_id:
+    unit = None
+    if unit_id:
+        unit = Unit.query.get(int(unit_id))
+        if not unit:
+            abort(404, f"Единица #{unit_id} не найдена")
+        if unit.status in (4, 5):
+            abort(400, f"Единица #{unit_id} уже продана")
+        sku = unit.sku
+    elif sku_id:
         sku = SKU.query.get(int(sku_id))
     elif ean13:
         sku = SKU.query.filter(SKU.ean13 == ean13, SKU.has_marking == False).first()
@@ -768,10 +778,11 @@ def sell_no_marking():
     if sku.has_marking:
         abort(400, "Этот товар имеет маркировку — используйте стандартную продажу")
 
-    unit = Unit.query.filter(
-        Unit.sku_id == sku.id,
-        Unit.status.notin_([4, 5]),
-    ).first()
+    if not unit:
+        unit = Unit.query.filter(
+            Unit.sku_id == sku.id,
+            Unit.status.notin_([4, 5]),
+        ).first()
 
     if not unit:
         unit = Unit(

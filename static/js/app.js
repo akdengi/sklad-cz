@@ -1453,6 +1453,101 @@ function previewAddCode() {
   }, 400);
 }
 
+function cartItem(u, price) {
+  return {
+    unit_id: u.id,
+    cz_code: u.cz_code || null,
+    sku_name: u.sku_name,
+    sku_article: u.sku_article || '',
+    has_marking: !!u.cz_code,
+    price: price,
+    warehouse_id: u.warehouse_id,
+    warehouse_name: u.warehouse_name,
+  };
+}
+
+// ===== МАССОВАЯ ПРОДАЖА ИЗ ОСТАТКОВ =====
+let bulkSellUnits = [];
+
+// Выбранные в «Остатках» непроданные единицы (запросы порциями: сервер отдаёт до 500 за раз)
+async function fetchSelectedStockUnits() {
+  const ids = [...selectedUnits.stock];
+  const units = [];
+  for (let i = 0; i < ids.length; i += 500) {
+    const data = await api('/api/units?per_page=500&ids=' + ids.slice(i, i + 500).join(','));
+    units.push(...data.units);
+  }
+  return units;
+}
+
+// Причина, по которой единицу нельзя продать, или null
+function sellBlocker(u) {
+  if (qsCart.some(i => i.unit_id === u.id)) return 'уже в корзине';
+  if (u.cz_code) return u.status === 3 ? null : `статус «${STATUSES[u.status]}», нужен «В обороте»`;
+  return u.has_marking ? 'нет кода ЧЗ' : null;
+}
+
+async function openBulkSellModal() {
+  let units;
+  try { units = await fetchSelectedStockUnits(); } catch (e) { toast(e.message, 'error'); return; }
+  bulkSellUnits = [];
+  const skipped = {};
+  const missing = selectedUnits.stock.size - units.length;
+  if (missing > 0) skipped['уже продан или удалён'] = missing;
+  units.forEach(u => {
+    const reason = sellBlocker(u);
+    if (reason) skipped[reason] = (skipped[reason] || 0) + 1;
+    else bulkSellUnits.push(u);
+  });
+
+  const groups = new Map();
+  bulkSellUnits.forEach(u => {
+    if (!groups.has(u.sku_id)) groups.set(u.sku_id, { name: u.sku_name, article: u.sku_article, count: 0 });
+    groups.get(u.sku_id).count++;
+  });
+  document.getElementById('bulk-sell-skipped').innerHTML = Object.keys(skipped).length
+    ? `<div class="alert alert-warning py-2 small">Не попадут в продажу:<br>${Object.entries(skipped).map(([r, n]) => `${n} ед. — ${esc(r)}`).join('<br>')}</div>` : '';
+  document.querySelector('#bulk-sell-table tbody').innerHTML = [...groups].map(([skuId, g]) => `<tr>
+      <td>${esc(g.name)} <span class="text-muted">${esc(g.article || '')}</span></td>
+      <td>${g.count}</td>
+      <td><input type="number" class="form-control form-control-sm bulk-sell-price" data-sku="${skuId}" step="0.01" min="0.01" placeholder="0.00" oninput="updateBulkSellTotal()"></td>
+    </tr>`).join('') || '<tr><td colspan="3" class="text-center text-muted">Нет единиц, доступных для продажи</td></tr>';
+  document.getElementById('bulk-sell-price-all').value = '';
+  updateBulkSellTotal();
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('bulk-sell-modal')).show();
+}
+
+function applyBulkSellPrice(val) {
+  document.querySelectorAll('.bulk-sell-price').forEach(el => { el.value = val; });
+  updateBulkSellTotal();
+}
+
+function bulkSellPrices() {
+  const prices = {};
+  document.querySelectorAll('.bulk-sell-price').forEach(el => { prices[el.dataset.sku] = parseFloat(el.value) || 0; });
+  return prices;
+}
+
+function updateBulkSellTotal() {
+  const prices = bulkSellPrices();
+  const total = bulkSellUnits.reduce((s, u) => s + prices[u.sku_id], 0);
+  document.getElementById('bulk-sell-total').textContent = `${bulkSellUnits.length} ед. на ${total.toFixed(2)} ₽`;
+  document.getElementById('bulk-sell-btn').disabled =
+    !bulkSellUnits.length || Object.values(prices).some(p => p <= 0);
+}
+
+function confirmBulkSell() {
+  const prices = bulkSellPrices();
+  bulkSellUnits.forEach(u => qsCart.push(cartItem(u, prices[u.sku_id])));
+  const count = bulkSellUnits.length;
+  bulkSellUnits = [];
+  bootstrap.Modal.getInstance(document.getElementById('bulk-sell-modal')).hide();
+  clearSelection('stock');
+  document.getElementById('qs-result').innerHTML = '';
+  document.querySelector('#nav .nav-link[data-tab="quicksell"]').click();
+  toast(`Добавлено в продажу: ${count} ед. Укажите номер заказа и склад`, 'success');
+}
+
 async function addToCart() {
   const code = document.getElementById('qs-add-code').value.trim();
   const price = parseFloat(document.getElementById('qs-add-price').value);
@@ -1496,17 +1591,7 @@ async function addToCart() {
       return;
     }
 
-    const isNoMarking = !u.cz_code;
-
-    qsCart.push({
-      unit_id: u.id,
-      cz_code: u.cz_code || null,
-      sku_name: u.sku_name,
-      sku_article: u.sku_article || '',
-      has_marking: !isNoMarking,
-      price: price,
-      warehouse_name: u.warehouse_name,
-    });
+    qsCart.push(cartItem(u, price));
 
     document.getElementById('qs-add-code').value = '';
     document.getElementById('qs-add-price').value = '';
@@ -1615,9 +1700,12 @@ async function submitCart() {
   btn.disabled = true;
   btn.innerHTML = '<i class="bi bi-hourglass-split"></i> Обработка...';
 
+  // Сначала единицы, уже лежащие на складе списания: перенос на виртуальный склад
+  // удаляет с него непроданную единицу того же SKU, и она может быть в этой же корзине
+  const items = [...qsCart].sort((a, b) => (b.warehouse_id === targetWh) - (a.warehouse_id === targetWh));
+
   let success = 0, errors = [];
-  for (let i = 0; i < qsCart.length; i++) {
-    const item = qsCart[i];
+  for (const item of items) {
     try {
       if (item.has_marking) {
         const payload = { cz_code: item.cz_code };
@@ -1629,9 +1717,7 @@ async function submitCart() {
         if (buyerInn) payload.buyer_inn = buyerInn;
         await api('/api/units/quick-sell', { method: 'POST', body: JSON.stringify(payload) });
       } else {
-        const payload = {};
-        const uData = await api(`/api/units/${item.unit_id}`);
-        payload.sku_id = uData.unit ? uData.unit.sku_id : undefined;
+        const payload = { unit_id: item.unit_id };
         if (targetWh) payload.target_warehouse_id = targetWh;
         if (orderNumber) payload.order_number = orderNumber;
         if (item.price) payload.disposal_price = item.price;
@@ -2098,18 +2184,52 @@ function stripHash(s) {
   return s.replace(/^#+/g, '').trim();
 }
 
+// Единицы, выбранные в «Остатках» для печати; null — печать по SKU и номерам
+let labelUnitIds = null;
+
+// [1,2,3,7] -> "1-3,7"
+function compressIds(ids) {
+  const sorted = [...new Set(ids)].sort((a, b) => a - b);
+  const parts = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const start = sorted[i];
+    while (sorted[i + 1] === sorted[i] + 1) i++;
+    parts.push(start === sorted[i] ? `${start}` : `${start}-${sorted[i]}`);
+  }
+  return parts.join(',');
+}
+
+function labelParams() {
+  const params = new URLSearchParams({
+    copies: parseInt(document.getElementById('lbl-total').value) || 1,
+    size: document.getElementById('lbl-size').value,
+    layout: document.getElementById('lbl-layout').value,
+  });
+  if (labelUnitIds) {
+    params.set('ids', compressIds(labelUnitIds));
+    return params;
+  }
+  const skuId = document.getElementById('lbl-sku').value;
+  const range = document.getElementById('lbl-range').value.trim();
+  if (!skuId) { toast('Выберите SKU', 'error'); return null; }
+  if (!/^#*\s*\d+(\s*-\s*#*\s*\d+)?(\s*,\s*#*\s*\d+(\s*-\s*#*\s*\d+)?)*$/.test(range)) {
+    toast('Неверный формат номеров. Пример: #1, #3-#7', 'error');
+    return null;
+  }
+  params.set('sku_id', skuId);
+  params.set('range', range);
+  return params;
+}
+
 async function downloadLabels() {
-  const skuId = parseInt(document.getElementById('lbl-sku').value);
-  const range = document.getElementById('lbl-range').value;
-  const copies = parseInt(document.getElementById('lbl-total').value) || 1;
-  const size = document.getElementById('lbl-size').value;
-  const layout = document.getElementById('lbl-layout').value;
-  const r = await fetch(`/api/labels/pdf?sku_id=${skuId}&range=${encodeURIComponent(range)}&copies=${copies}&size=${size}&layout=${layout}`);
+  const params = labelParams();
+  if (!params) return;
+  const r = await fetch('/api/labels/pdf?' + params);
   if (!r.ok) { toast(await r.text(), 'error'); return; }
   const blob = await r.blob();
   const cd = r.headers.get('Content-Disposition') || '';
   const match = cd.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
-  const fname = match ? decodeURIComponent(match[1]) : `labels_${skuId}.pdf`;
+  const fname = match ? decodeURIComponent(match[1]) : 'labels.pdf';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = fname;
@@ -2117,31 +2237,21 @@ async function downloadLabels() {
   toast('PDF скачан', 'success');
 }
 
-async function printLabels() {
-  const skuId = parseInt(document.getElementById('lbl-sku').value);
-  const range = document.getElementById('lbl-range').value;
-  const copies = parseInt(document.getElementById('lbl-total').value) || 1;
-  const size = document.getElementById('lbl-size').value;
-  const layout = document.getElementById('lbl-layout').value;
-  const r = await fetch(`/api/labels/pdf?sku_id=${skuId}&range=${encodeURIComponent(range)}&copies=${copies}&size=${size}&layout=${layout}`);
-  if (!r.ok) { toast(await r.text(), 'error'); return; }
-  const blob = await r.blob();
-  const blobUrl = URL.createObjectURL(blob);
-  const win = window.open('', '_blank');
-  if (!win) { toast('Блокировщик поп-ups воспрепятствовал открытию', 'error'); return; }
-  win.document.write(`<!DOCTYPE html><html><head><style>body{margin:0}embed{width:100%;height:100vh}</style></head><body><embed id="pdf" src="${blobUrl}" type="application/pdf"></body></html>`);
-  win.document.close();
-  const embed = win.document.getElementById('pdf');
-  embed.onload = function() { setTimeout(function() { win.print(); }, 300); };
+// PDF открывается по обычному адресу: Яндекс Браузер блокирует blob-PDF внутри
+// about:blank (about:blank#blocked). Диалог печати вызывает сам PDF (print=1).
+function printLabels() {
+  const params = labelParams();
+  if (!params) return;
+  params.set('print', '1');
+  const win = window.open('/api/labels/pdf?' + params, '_blank');
+  if (!win) toast('Браузер заблокировал новую вкладку. Разрешите всплывающие окна для этого сайта', 'error');
 }
 
 async function downloadPrintLabels(format) {
-  const skuId = parseInt(document.getElementById('lbl-sku').value);
-  const range = document.getElementById('lbl-range').value;
-  const copies = parseInt(document.getElementById('lbl-total').value) || 1;
-  const size = document.getElementById('lbl-size').value;
-  const layout = document.getElementById('lbl-layout').value;
-  const r = await fetch(`/api/labels/print?sku_id=${skuId}&range=${encodeURIComponent(range)}&copies=${copies}&format=${format}&size=${size}&layout=${layout}`);
+  const params = labelParams();
+  if (!params) return;
+  params.set('format', format);
+  const r = await fetch('/api/labels/print?' + params);
   if (!r.ok) { toast(await r.text(), 'error'); return; }
   const blob = await r.blob();
   const a = document.createElement('a');
@@ -2151,9 +2261,32 @@ async function downloadPrintLabels(format) {
   toast(`${format.toUpperCase()} скачан`, 'success');
 }
 
+function setLabelSelection(units) {
+  labelUnitIds = units ? units.map(u => u.id) : null;
+  document.querySelectorAll('.lbl-manual').forEach(el => el.classList.toggle('d-none', !!units));
+  document.getElementById('lbl-selection').classList.toggle('d-none', !units);
+  if (!units) return;
+  const skuCount = new Set(units.map(u => u.sku_id)).size;
+  const noCz = units.filter(u => u.has_marking && !u.cz_code).length;
+  document.getElementById('lbl-selection-text').innerHTML =
+    `Выбрано из остатков: <strong>${units.length}</strong> ед., товаров (SKU): <strong>${skuCount}</strong>` +
+    (noCz ? `<br><span class="text-danger"><i class="bi bi-exclamation-triangle"></i> Без кода ЧЗ: ${noCz} ед. На их этикетках будет сгенерированный код, а не настоящий КМ</span>` : '');
+}
+
+async function openLabelsForSelected() {
+  try {
+    const units = await fetchSelectedStockUnits();
+    if (!units.length) { toast('Выбранные единицы не найдены на остатках', 'error'); return; }
+    setLabelSelection(units);
+    document.getElementById('lbl-total').value = '1';
+    document.querySelector('#nav .nav-link[data-tab="labels"]').click();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
 let pendingLabelSkuId = null;
 
 function openLabelsForUnit(skuId, unitId) {
+  setLabelSelection(null);
   pendingLabelSkuId = skuId;
   document.querySelector('#nav .nav-link[data-tab="labels"]').click();
   document.getElementById('lbl-range').value = '#' + unitId;
@@ -2173,6 +2306,7 @@ async function searchSkuByCz() {
       const r = await api(`/api/units/find-by-code?code=${encodeURIComponent(extractShortCZ(code))}`);
       if (r.found) {
         const u = r.unit;
+        setLabelSelection(null);
         document.getElementById('lbl-sku').value = u.sku_id;
         document.getElementById('lbl-range').value = '#' + u.id;
         const short = (normalizeCZ(u.cz_code || '').replace(/^\xe8/, '')).split('\u001d')[0];
