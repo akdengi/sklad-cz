@@ -46,11 +46,18 @@ DISPOSAL_DOC_TYPES = [
     "УПД",
 ]
 
-DISPOSAL_STATUSES = [
-    "Не начато",
-    "Отправлено в ЧЗ",
-    "Подтверждено ЧЗ",
-]
+# Статусы отчёта о выводе. Код 2 остался от старых версий, см. миграцию в init_db.
+DISPOSAL_NEW = 0
+DISPOSAL_CONFIRMED = 1
+DISPOSAL_SENT = 3
+DISPOSAL_REJECTED = 4
+
+DISPOSAL_STATUSES = {
+    DISPOSAL_NEW: "Не начато",
+    DISPOSAL_CONFIRMED: "Подтверждено ЧЗ",
+    DISPOSAL_SENT: "Отправлено в ЧЗ",
+    DISPOSAL_REJECTED: "Отклонено ЧЗ",
+}
 
 SETTINGS_PATH = Path(__file__).parent.parent / "instance" / "settings.json"
 

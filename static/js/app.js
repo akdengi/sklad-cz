@@ -79,7 +79,10 @@ const DISPOSAL_REASONS = {
   "market_recall":"Отзыв товара с рынка",
 };
 const DISPOSAL_REASONS_NO_DOCS = ["loss","destruction","utilization","market_recall"];
-const DISPOSAL_STATUSES = ["Не начато","Отправлено в ЧЗ","Подтверждено ЧЗ"];
+const DISPOSAL_STATUSES = {0:"Не начато",1:"Подтверждено ЧЗ",3:"Отправлено в ЧЗ",4:"Отклонено ЧЗ"};
+const DISPOSAL_SENT = 3;
+// Отклонённый отчёт нужно подать заново, поэтому срок по нему продолжает идти
+const isNotReported = u => u.disposal_status === 0 || u.disposal_status === 4;
 const REQUIRES_INN = ["own_needs","production","gratuitous_transfer"];
 // Причины, по которым вывод из оборота отправляется через API; остальные — вручную в ЛК ЧЗ
 const API_DISPOSAL_REASONS = ["remote_sale","own_needs","production","gratuitous_transfer"];
@@ -310,9 +313,11 @@ function statusBadge(s) {
   return `<span class="badge bg-${v[s] || 'secondary'}">${STATUSES[s]}</span>`;
 }
 
-function disposalBadge(s) {
-  const v = ['secondary', 'success'];
-  return `<span class="badge bg-${v[s] || 'secondary'}">${DISPOSAL_STATUSES[s] || '—'}</span>`;
+function disposalBadge(u) {
+  const s = u.disposal_status;
+  const v = { 1: 'success', 3: 'info text-dark', 4: 'danger' };
+  const error = s === 4 ? u.cz_doc_error : '';
+  return `<span class="badge bg-${v[s] || 'secondary'}" title="${esc(error || '')}">${DISPOSAL_STATUSES[s] || '—'}</span>`;
 }
 
 function updateDisposalFields() {
@@ -419,7 +424,9 @@ async function renderDashboard() {
     { num: data.sold_units, lbl: 'Продано', icon: 'bi-cart-check', color: 'danger' },
     { num: data.sold_total_price ? data.sold_total_price.toFixed(0) + ' ₽' : '0 ₽', lbl: 'Сумма продаж', icon: 'bi-cash', color: 'success' },
     { num: data.disposal_ready, lbl: 'Готовы к выводу', icon: 'bi-arrow-up-right', color: 'info' },
-    { num: data.disposal_sent, lbl: 'Подтверждено в ЧЗ', icon: 'bi-check-circle', color: 'success' },
+    { num: data.disposal_sent, lbl: 'Ждут ответа ЧЗ', icon: 'bi-hourglass-split', color: 'info' },
+    ...(data.disposal_rejected ? [{ num: data.disposal_rejected, lbl: 'Отклонено ЧЗ', icon: 'bi-x-circle', color: 'danger' }] : []),
+    { num: data.disposal_confirmed, lbl: 'Подтверждено в ЧЗ', icon: 'bi-check-circle', color: 'success' },
   ];
   stats.forEach(s => {
     html += `<div class="col"><div class="card stat-card"><div class="num text-${s.color}">${s.num}</div><div class="lbl"><i class="bi ${s.icon}"></i> ${s.lbl}</div></div></div>`;
@@ -485,7 +492,7 @@ async function renderDashboard() {
       <td>${statusBadge(u.status)}${u.was_returned ? ' <span class="badge bg-danger"><i class="bi bi-arrow-counterclockwise"></i> Возвращено</span>' : ''}</td>
       <td>${esc(u.order_number || '—')}</td>
       <td>${u.cz_code ? '<i class="bi bi-check-circle-fill text-success"></i>' : ''}</td>
-      <td>${u.disposal_status ? disposalBadge(u.disposal_status) : '—'}</td>
+      <td>${u.disposal_status ? disposalBadge(u) : '—'}</td>
       <td><button class="btn btn-outline-primary btn-sm" onclick="showUnitDetail(${u.id})"><i class="bi bi-info-circle"></i></button></td>
     </tr>
   `).join('') || '<tr><td colspan="9" class="text-center text-muted">Нет данных</td></tr>';
@@ -1213,7 +1220,9 @@ async function showUnitDetail(id) {
         <p class="mb-1"><strong>Адрес:</strong> ${esc(u.disposal_address || '(пусто)')}</p>
         <p class="mb-1"><strong>FIAS ID:</strong> ${u.disposal_fias_id ? '<code>' + esc(u.disposal_fias_id) + '</code>' : '—'}</p>
         <p class="mb-1"><strong>Цена:</strong> ${u.disposal_price ? u.disposal_price.toFixed(2) + ' руб' : '—'}</p>
-        <p class="mb-0"><strong>Статус отчёта:</strong> ${disposalBadge(u.disposal_status)}</p>
+        <p class="mb-0"><strong>Статус отчёта:</strong> ${disposalBadge(u)}</p>
+        ${u.disposal_status === 4 && u.cz_doc_error ? `<p class="mb-0 mt-1 text-danger text-break"><strong>Ответ ЧЗ:</strong> ${esc(u.cz_doc_error)}</p>` : ''}
+        ${u.cz_doc_id ? `<p class="mb-0 mt-1"><strong>Документ в ЧЗ:</strong> <code>${esc(u.cz_doc_id)}</code></p>` : ''}
       </div>
     `;
   }
@@ -1951,13 +1960,13 @@ async function renderSold() {
   tbody.innerHTML = data.units.map(u => {
     const deadline = getDeadlineInfo(u.sold_date, u.has_marking);
     let deadlineBadge = '';
-    if (u.has_marking && u.disposal_status === 0 && u.sold_date) {
+    if (u.has_marking && isNotReported(u) && u.sold_date) {
       if (deadline.urgent) deadlineBadge = `<span class="badge bg-danger"><i class="bi bi-exclamation-triangle"></i> Просрочено!</span>`;
       else if (deadline.warning) deadlineBadge = `<span class="badge bg-warning text-dark"><i class="bi bi-clock"></i> Сгорает!</span>`;
       else deadlineBadge = `<span class="badge bg-success"><i class="bi bi-clock"></i> ${deadline.daysLeft} дн.</span>`;
     }
     return `
-    <tr class="${u.has_marking && u.disposal_status === 0 && deadline.urgent ? 'table-danger' : ''}">
+    <tr class="${u.has_marking && isNotReported(u) && deadline.urgent ? 'table-danger' : ''}">
       <td><input type="checkbox" class="form-check-input" data-id="${u.id}" onchange="toggleRow('sold',${u.id},this.checked)" ${selectedUnits.sold.has(u.id) ? 'checked' : ''}></td>
       <td class="font-monospace fw-bold">#${u.id}</td>
       <td>${esc(u.sku_name || '')}</td>
@@ -1968,7 +1977,7 @@ async function renderSold() {
       <td class="text-success fw-semibold">${u.disposal_price ? u.disposal_price.toFixed(2) + ' ₽' : '—'}</td>
       <td>${u.sold_date ? '<i class="bi bi-check-square-fill text-success"></i>' : '<i class="bi bi-square text-muted"></i>'}</td>
       <td>${u.has_marking ? (u.cz_status ? czStatusBadge(u.cz_status) : '<span class="text-muted">—</span>') : '<span class="text-muted">—</span>'}</td>
-      <td>${u.has_marking ? disposalBadge(u.disposal_status) : '<span class="text-muted">—</span>'}</td>
+      <td>${u.has_marking ? disposalBadge(u) : '<span class="text-muted">—</span>'}</td>
       <td>${u.cz_code ? `<div class="code-box" style="font-size:10px;max-width:150px">${esc((normalizeCZ(u.cz_code).replace(/^\xe8/, '')).split('\u001d')[0])}</div>` : '—'}</td>
       <td class="text-nowrap">
         <button class="btn btn-outline-primary btn-sm" onclick="showUnitDetail(${u.id})" title="Подробнее"><i class="bi bi-info-circle"></i></button>
@@ -2060,11 +2069,11 @@ async function renderDisposal() {
   tbody.innerHTML = units.map(u => {
     const deadline = getDeadlineInfo(u.sold_date, u.has_marking);
     let deadlineBadge = '';
-    if (u.disposal_status === 0 && u.sold_date) {
+    if (isNotReported(u) && u.sold_date) {
       if (deadline.urgent) deadlineBadge = `<span class="badge bg-danger ms-1"><i class="bi bi-exclamation-triangle"></i> Просрочено</span>`;
       else if (deadline.warning) deadlineBadge = `<span class="badge bg-warning text-dark ms-1"><i class="bi bi-clock"></i> Сгорает!</span>`;
     }
-    return `<tr class="${u.disposal_status === 0 && deadline.urgent ? 'table-danger' : ''}">
+    return `<tr class="${isNotReported(u) && deadline.urgent ? 'table-danger' : ''}">
       <td><input type="checkbox" class="form-check-input" data-id="${u.id}" onchange="toggleRow('disposal',${u.id},this.checked)" ${selectedUnits.disposal.has(u.id) ? 'checked' : ''}></td>
       <td class="font-monospace fw-bold">#${u.id}</td>
       <td>${esc(u.sku_name || '')} <span class="text-primary font-monospace">${esc(u.sku_article || '')}</span></td>
@@ -2076,7 +2085,7 @@ async function renderDisposal() {
       <td>${esc(u.disposal_doc_type || '')} ${u.disposal_doc_number ? '№' + esc(u.disposal_doc_number) : ''}</td>
       <td>${fmtDate(u.disposal_doc_date)}${deadlineBadge}</td>
       <td>${u.disposal_price ? u.disposal_price.toFixed(2) : '—'}</td>
-      <td>${disposalBadge(u.disposal_status)}</td>
+      <td>${disposalBadge(u)}${u.disposal_status === 4 && u.cz_doc_error ? `<div class="small text-danger text-truncate" style="max-width:220px" title="${esc(u.cz_doc_error)}">${esc(u.cz_doc_error)}</div>` : ''}</td>
       <td>${u.cz_status ? czStatusBadge(u.cz_status) : '<span class="text-muted">—</span>'}</td>
       <td class="text-nowrap">
         <button class="btn btn-outline-primary btn-sm" onclick="showUnitDetail(${u.id})" title="Подробнее"><i class="bi bi-info-circle"></i></button>
@@ -2087,6 +2096,37 @@ async function renderDisposal() {
   }).join('') || '<tr><td colspan="13" class="text-center text-muted">Нет единиц для вывода из оборота</td></tr>';
 
   renderPagination('disposal', disposalPage, totalPages, data.total, 'disposalPage');
+  if (units.some(u => u.disposal_status === DISPOSAL_SENT)) watchReceipts();
+}
+
+// Ответ ЧЗ по отправленным документам приходит не сразу: спрашиваем, пока открыта вкладка вывода
+const RECEIPT_POLL_LIMIT = 20;
+let receiptPollTimer = null;
+let receiptPolls = 0;
+
+function watchReceipts() {
+  if (receiptPollTimer || receiptPolls >= RECEIPT_POLL_LIMIT) return;
+  receiptPollTimer = setTimeout(pollReceipts, receiptPolls ? 15000 : 3000);
+}
+
+async function pollReceipts() {
+  receiptPollTimer = null;
+  if (document.getElementById('tab-disposal').classList.contains('d-none')) return;
+  receiptPolls++;
+  try {
+    const r = await api('/api/cz/receipt/refresh', { method: 'POST', body: '{}' });
+    if (r.errors.length) {
+      receiptPolls = RECEIPT_POLL_LIMIT;
+      toast(`Не удалось узнать ответ ЧЗ: ${r.errors[0]}`, 'warning');
+    }
+    if (r.rejected) toast(`ЧЗ отклонил отчёт: ${r.rejected} ед. Причина указана в таблице`, 'error');
+    else if (r.confirmed) toast(`ЧЗ подтвердил вывод: ${r.confirmed} ед.`, 'success');
+    if (r.confirmed || r.rejected) renderDisposal();
+    else if (r.pending) watchReceipts();
+  } catch (e) {
+    receiptPolls = RECEIPT_POLL_LIMIT;
+    toast(`Не удалось узнать ответ ЧЗ: ${e.message}`, 'warning');
+  }
 }
 
 async function renderSelects() {
@@ -2395,6 +2435,10 @@ async function exportDisposalReport() {
     return;
   }
 
+  const reported = units.filter(u => !isNotReported(u));
+  if (reported.length) toast(`Уже отправлены или подтверждены: ${reported.length} ед. Повторно не отправляются`, 'warning');
+  units = units.filter(isNotReported);
+
   const isApi = u => !u.disposal_reason || API_DISPOSAL_REASONS.includes(u.disposal_reason);
   const manual = units.filter(u => !isApi(u));
   if (manual.length > 0) {
@@ -2443,9 +2487,10 @@ async function confirmDisposalSubmit() {
   toast('Отправка документов...', 'info');
   try {
     const r = await api('/api/cz/receipt/create', { method: 'POST', body: JSON.stringify({ unit_ids: ids }) });
+    receiptPolls = 0;  // снова ждём ответа ЧЗ
     const docIds = r.documents.map(d => d.document_id || 'N/A').join(', ');
     if (r.success) {
-      toast(`Отправлено: ${r.units_processed} ед., документов: ${r.documents.length}. ID: ${docIds}`, 'success');
+      toast(`Отправлено: ${r.units_processed} ед., документов: ${r.documents.length}. Ждём ответа ЧЗ`, 'success');
       clearSelection('disposal');
     } else {
       alert(`Отправлено ${r.units_processed} из ${ids.length} ед. (ID: ${docIds}).\n\nНе отправлено:\n${r.errors.join('\n')}`);

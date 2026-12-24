@@ -160,14 +160,22 @@ def init_db(app):
             db.session.rollback()
             print(f"[warn] Не удалось создать уникальный индекс: {e}")
 
-        # Миграция disposal_status: 2 -> 1 (старое "Подтверждено ЧЗ" → новое)
+        # До v1.9 отправленный отчёт сразу считался подтверждённым (код 2, после перезапуска 1).
+        # Если ЧЗ не показывает код выбывшим, это лишь «Отправлено» (3).
         try:
-            result = db.session.execute(
-                text("UPDATE unit SET disposal_status = 1 WHERE disposal_status = 2")
-            )
+            retired = "COALESCE(cz_status, '') IN ('RETIRED', 'WITHDRAWN', 'WRITTEN_OFF')"
+            db.session.execute(text(
+                f"UPDATE unit SET disposal_status = CASE WHEN {retired} THEN 1 ELSE 3 END "
+                "WHERE disposal_status = 2"
+            ))
+            result = db.session.execute(text(
+                "UPDATE unit SET disposal_status = 3 WHERE disposal_status = 1 AND status = 4 "
+                f"AND cz_doc_id IS NULL AND cz_code != '' AND NOT {retired} "
+                "AND COALESCE(cz_status, '') != 'INTRODUCED_RETURNED'"
+            ))
+            db.session.commit()
             if result.rowcount > 0:
-                db.session.commit()
-                print(f"  [migration] unit: disposal_status 2 -> 1 ({result.rowcount} rows)")
+                print(f"  [migration] unit: неподтверждённые отчёты -> «Отправлено» ({result.rowcount})")
         except Exception as e:
             db.session.rollback()
 

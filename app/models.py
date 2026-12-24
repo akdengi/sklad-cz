@@ -127,6 +127,8 @@ class Unit(db.Model):
     disposal_fias_id = db.Column(db.String(50), nullable=True)
     disposal_price = db.Column(db.Float, nullable=True)
     disposal_status = db.Column(db.Integer, default=0)
+    cz_doc_id = db.Column(db.String(100), nullable=True)  # последний документ вывода, отправленный в ЧЗ
+    cz_doc_error = db.Column(db.Text, nullable=True)
     buyer_inn = db.Column(db.String(12), nullable=True)
     was_returned = db.Column(db.Boolean, default=False)
 
@@ -166,6 +168,8 @@ class Unit(db.Model):
             "disposal_fias_id": self.disposal_fias_id or "",
             "disposal_price": self.disposal_price,
             "disposal_status": self.disposal_status,
+            "cz_doc_id": self.cz_doc_id or "",
+            "cz_doc_error": self.cz_doc_error or "",
             "buyer_inn": self.buyer_inn or "",
             "was_returned": bool(self.was_returned),
             "has_marking": bool(self.sku.has_marking) if self.sku else True,

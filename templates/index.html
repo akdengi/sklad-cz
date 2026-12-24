@@ -379,7 +379,9 @@ body { background: #f0f2f5; }
         <select class="form-select form-select-sm" id="disposal-status-filter">
           <option value="all">Все</option>
           <option value="0">Не начато</option>
+          <option value="3">Отправлено в ЧЗ</option>
           <option value="1">Подтверждено ЧЗ</option>
+          <option value="4">Отклонено ЧЗ</option>
         </select>
       </div>
       <div class="col-auto"><label class="form-label small fw-semibold">Дата с</label><div class="input-group input-group-sm"><input type="text" class="form-control" id="disposal-date-from" placeholder="дд.мм.гггг" style="width:110px" readonly><input type="date" class="d-none" id="disposal-date-from-pick"><button class="btn btn-outline-secondary" type="button" onclick="openDatePicker('disposal-date-from')"><i class="bi bi-calendar3"></i></button></div></div>
@@ -883,7 +885,9 @@ body { background: #f0f2f5; }
             <div class="col-md-4"><label class="form-label small fw-semibold">Статус отчёта</label>
               <select class="form-select form-select-sm" id="unit-disposal-status">
                 <option value="0">Не начато</option>
+                <option value="3">Отправлено в ЧЗ</option>
                 <option value="1">Подтверждено ЧЗ</option>
+                <option value="4">Отклонено ЧЗ</option>
               </select>
             </div>
           </div>

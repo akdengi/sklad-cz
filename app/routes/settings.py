@@ -6,7 +6,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 from flask import Blueprint, request, jsonify
-from app.utils import load_settings, save_settings, PRODUCT_GROUPS, DEFAULT_PRODUCT_GROUP
+from app.utils import load_settings, save_settings, PRODUCT_GROUPS, DEFAULT_PRODUCT_GROUP, DISPOSAL_SENT
 from app.config import MAX_BACKUPS, CZ_API_URL, REMOTE_HOST
 
 logger = logging.getLogger(__name__)
@@ -523,12 +523,17 @@ def cz_check_single():
                 unit.disposal_status = 1
             from app import db
             db.session.commit()
+            # Отчёт отправлен, а код ещё не выбыл — узнаём, что ЧЗ ответил по документу
+            if unit.disposal_status == DISPOSAL_SENT and unit.cz_doc_id:
+                from app.receipts import refresh_receipts
+                refresh_receipts([u.id for u in Unit.query.filter_by(cz_doc_id=unit.cz_doc_id)])
             return jsonify({
                 "ok": True,
-                "cz_status": cz_status_raw,
+                "cz_status": unit.cz_status,
                 "cz_check_date": unit.cz_check_date,
                 "unit_status": unit.status,
                 "disposal_status": unit.disposal_status,
+                "cz_doc_error": unit.cz_doc_error or "",
             })
         from app import db
         unit.cz_status = None
@@ -612,6 +617,8 @@ def _do_cz_check_all():
                     pass
 
             db.session.commit()
+            from app.receipts import refresh_receipts
+            refresh_receipts()
             cz_check_status["last_result"] = f"Проверено: {len(all_codes)} кодов"
         except Exception as e:
             cz_check_status["last_error"] = str(e)

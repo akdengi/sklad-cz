@@ -988,11 +988,12 @@ def update_unit(uid):
     u.disposal_fias_id = data.get("disposal_fias_id", u.disposal_fias_id)
     u.disposal_price = data.get("disposal_price", u.disposal_price)
     u.buyer_inn = data.get("buyer_inn", u.buyer_inn)
-    new_disposal_status = int(data.get("disposal_status") or u.disposal_status)
-    # Подтверждение ЧЗ возможно только при статусе Выбыл
-    if new_disposal_status == 1 and u.cz_status not in ('RETIRED', 'WITHDRAWN', 'WRITTEN_OFF'):
-        new_disposal_status = 0
-    u.disposal_status = new_disposal_status
+    new_disposal_status = data.get("disposal_status")
+    if new_disposal_status is None:
+        new_disposal_status = u.disposal_status
+    # Вручную подтвердить отчёт можно, только если ЧЗ уже показывает код выбывшим
+    if int(new_disposal_status or 0) != 1 or u.cz_status in ('RETIRED', 'WITHDRAWN', 'WRITTEN_OFF'):
+        u.disposal_status = int(new_disposal_status or 0)
     u.updated_at = datetime.utcnow()
     try:
         db.session.commit()

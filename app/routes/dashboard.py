@@ -4,6 +4,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import joinedload
 from app import db
 from app.models import Warehouse, SKU, Unit
+from app.utils import DISPOSAL_NEW, DISPOSAL_CONFIRMED, DISPOSAL_SENT, DISPOSAL_REJECTED
 
 dashboard_bp = Blueprint("dashboard", __name__)
 
@@ -43,14 +44,16 @@ def summary():
         db.func.coalesce(db.func.sum(Unit.disposal_price), 0)
     ).filter(Unit.status.in_([4, 5])).scalar()
 
+    # Отклонённый отчёт нужно подать заново, поэтому он считается неподанным
+    not_reported = Unit.disposal_status.in_([DISPOSAL_NEW, DISPOSAL_REJECTED])
     disposal_ready = Unit.query.filter(
-        Unit.disposal_status == 0,
+        not_reported,
         Unit.sold_date != None,
         Unit.status.in_([4, 5]),
     ).join(SKU).filter(SKU.has_marking == True).count()
-    disposal_sent = Unit.query.filter(
-        Unit.disposal_status == 1,
-    ).count()
+    disposal_confirmed = Unit.query.filter(Unit.disposal_status == DISPOSAL_CONFIRMED).count()
+    disposal_sent = Unit.query.filter(Unit.disposal_status == DISPOSAL_SENT).count()
+    disposal_rejected = Unit.query.filter(Unit.disposal_status == DISPOSAL_REJECTED).count()
 
     today = datetime.utcnow().date()
     deadline_overdue = []
@@ -58,7 +61,7 @@ def summary():
     deadline_ok = []
     sold_pending = Unit.query.filter(
         Unit.status.in_([4, 5]),
-        Unit.disposal_status == 0,
+        not_reported,
         Unit.sold_date != None,
     ).all()
     for u in sold_pending:
@@ -99,7 +102,7 @@ def summary():
             db.func.coalesce(db.func.sum(Unit.disposal_price), 0)
         ).filter(Unit.sku_id == s.id, Unit.status.in_([4, 5])).scalar()
         in_disposal = s.units.filter(
-            Unit.disposal_status == 0,
+            not_reported,
             Unit.status.in_([4, 5]),
         ).count()
         for w in warehouses:
@@ -161,6 +164,8 @@ def summary():
         "sold_total_price": sold_total_price,
         "disposal_ready": disposal_ready,
         "disposal_sent": disposal_sent,
+        "disposal_confirmed": disposal_confirmed,
+        "disposal_rejected": disposal_rejected,
         "deadline_overdue": deadline_overdue,
         "deadline_warning": deadline_warning,
         "deadline_ok": deadline_ok,

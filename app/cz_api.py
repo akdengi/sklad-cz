@@ -475,6 +475,80 @@ def check_document_status_by_id(
         return {"success": False, "error_code": 0, "error_message": str(e)}
 
 
+# Окончательные отрицательные статусы документа; прочие, кроме CHECKED_OK, — ещё в обработке
+DOC_REJECTED_STATUSES = {
+    "CHECKED_NOT_OK": "Документ обработан с ошибками",
+    "PARSE_ERROR": "Документ не прошёл проверку формата",
+    "PROCESSING_ERROR": "Техническая ошибка при обработке документа",
+    "CANCELLED": "Документ аннулирован",
+}
+
+
+def _doc_errors_text(data: dict) -> str:
+    """Тексты ошибок документа: ЧЗ отдаёт их строками или объектами в разных полях."""
+    texts = []
+    for key in ("errors", "documentErrors", "errorMessages", "errorMessage", "downloadDesc"):
+        value = data.get(key)
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, dict):
+                item = (item.get("errorDescription") or item.get("description")
+                        or item.get("message") or json.dumps(item, ensure_ascii=False))
+            item = str(item or "").strip()
+            if item and item not in texts:
+                texts.append(item)
+    return "; ".join(texts)[:2000]
+
+
+def get_receipt_result(doc_id: str) -> dict:
+    """
+    Чем закончилась обработка документа в ЧЗ.
+
+    Returns:
+        dict: {"state": "confirmed" | "rejected" | "pending", "status": "...", "error": "..."}.
+        Если узнать статус не удалось, state = "pending", а причина — в error.
+    """
+    s = load_settings()
+    pg = get_product_group_code(s.get("product_group", "27"))
+    url = f"{_get_base_url().replace('/v3/', '/v4/')}/doc/{doc_id}/info"
+
+    def fetch():
+        return requests.get(url, params={"pg": pg}, timeout=30, headers={
+            "accept": "application/json", "Authorization": f"Bearer {get_uuid_token()}",
+        })
+
+    data, error = None, ""
+    try:
+        r = fetch()
+        if r.status_code == 401:
+            reset_token()
+            r = fetch()
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list):
+                data = data[0] if data else None
+        elif r.status_code != 404:  # 404: только что отправленный документ ещё не виден
+            error = f"HTTP {r.status_code}: {r.text[:300]}"
+    except (requests.exceptions.RequestException, ValueError) as e:
+        error = str(e)
+
+    if not isinstance(data, dict) or not data.get("status"):
+        # Запасной путь: тот же документ в списке
+        listed = check_document_status_by_id(doc_id)
+        if not listed.get("success"):
+            return {"state": "pending", "status": "", "error": error}
+        data = listed["data"]
+
+    status = str(data.get("status") or "").strip().upper()
+    if status == "CHECKED_OK":
+        return {"state": "confirmed", "status": status, "error": ""}
+    if status in DOC_REJECTED_STATUSES:
+        details = _doc_errors_text(data)
+        title = DOC_REJECTED_STATUSES[status]
+        return {"state": "rejected", "status": status,
+                "error": f"{title}: {details}" if details else title}
+    return {"state": "pending", "status": status, "error": ""}
+
+
 # ===== Код для создания документов (LK_RECEIPT) =====
 
 # Типы документов для ввода/вывода по справочнику ЧЗ

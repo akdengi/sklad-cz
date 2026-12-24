@@ -12,7 +12,7 @@ from sqlalchemy.orm import joinedload
 
 from app import db
 from app.models import Warehouse, SKU, Unit
-from app.utils import GS, STATUSES, DISPOSAL_TYPES, DISPOSAL_REASONS, DISPOSAL_STATUSES, normalize_cz, find_duplicate_unit, find_first_unmarked_unit, validate_cz_code, cz_to_gs1_parenthesized, extract_gtin_from_cz
+from app.utils import GS, STATUSES, DISPOSAL_TYPES, DISPOSAL_REASONS, DISPOSAL_STATUSES, DISPOSAL_CONFIRMED, DISPOSAL_SENT, normalize_cz, find_duplicate_unit, find_first_unmarked_unit, validate_cz_code, cz_to_gs1_parenthesized, extract_gtin_from_cz
 
 import_export_bp = Blueprint("import_export", __name__)
 
@@ -314,7 +314,7 @@ def export_csv_units():
             u.buyer_inn or '',
             u.disposal_doc_type or '', u.disposal_doc_number or '',
             u.disposal_doc_date or '', u.disposal_address or '',
-            u.disposal_price or '', DISPOSAL_STATUSES[u.disposal_status] if u.disposal_status else '',
+            u.disposal_price or '', DISPOSAL_STATUSES.get(u.disposal_status, '') if u.disposal_status else '',
         ])
     bio = io.BytesIO(buf.getvalue().encode("utf-8"))
     return send_file(bio, mimetype="text/csv", as_attachment=True,
@@ -354,7 +354,7 @@ def export_disposal_csv():
             u.disposal_doc_type or '', u.disposal_doc_name or '',
             u.disposal_doc_number or '', u.disposal_doc_date or '',
             u.disposal_address or '', u.disposal_price or '',
-            DISPOSAL_STATUSES[u.disposal_status] if u.disposal_status else '',
+            DISPOSAL_STATUSES.get(u.disposal_status, '') if u.disposal_status else '',
             u.order_number or '', u.sold_date or '',
         ])
     bio = io.BytesIO(buf.getvalue().encode("utf-8"))
@@ -409,6 +409,8 @@ def import_json():
             disposal_address=u.get("disposal_address"),
             disposal_price=u.get("disposal_price"),
             disposal_status=u.get("disposal_status", 0),
+            cz_doc_id=u.get("cz_doc_id") or None,
+            cz_doc_error=u.get("cz_doc_error") or None,
             cz_offline_valid=cz_offline_valid,
         ))
     db.session.commit()
@@ -500,7 +502,7 @@ def create_cz_document():
             for u in units_list:
                 unit = Unit.query.get(u["id"])
                 if unit:
-                    unit.disposal_status = 1  # Подтверждено ЧЗ
+                    unit.disposal_status = DISPOSAL_SENT
             try:
                 db.session.commit()
             except Exception:
@@ -571,9 +573,9 @@ def create_receipt_document_route():
 
     Returns:
     {
-        "success": true,              # все документы приняты
+        "success": true,              # все документы отправлены (не значит, что приняты ЧЗ)
         "units_processed": 3,
-        "documents": [{"document_id": "...", "units": 3, "status": {...}}],
+        "documents": [{"document_id": "...", "units": 3}],
         "errors": []
     }
     """
@@ -599,7 +601,14 @@ def create_receipt_document_route():
     if not unit_dicts:
         return jsonify({"error": "Единицы не найдены"}), 404
 
-    problems = [f"#{u['id']}: {msg}" for u in unit_dicts if (msg := validate_receipt_unit(u))]
+    already = {
+        DISPOSAL_SENT: "отчёт уже отправлен, дождитесь ответа ЧЗ",
+        DISPOSAL_CONFIRMED: "вывод из оборота уже подтверждён",
+    }
+    problems = [
+        f"#{u['id']}: {msg}" for u in unit_dicts
+        if (msg := already.get(u["disposal_status"]) or validate_receipt_unit(u))
+    ]
     if problems:
         more = f" и ещё {len(problems) - 10}" if len(problems) > 10 else ""
         return jsonify({"error": "Отправка отменена. " + "; ".join(problems[:10]) + more}), 400
@@ -616,15 +625,15 @@ def create_receipt_document_route():
             errors.append(f"{label}: {result.get('error_message') or 'неизвестная ошибка'}")
             continue
         # Сохраняем сразу: следующий документ может не пройти
+        # Подтверждение придёт позже, см. refresh_receipts
+        doc_id = str(_extract_document_id(result) or "").strip().strip('"')
         for u in group:
-            units[u["id"]].disposal_status = 2
+            unit = units[u["id"]]
+            unit.disposal_status = DISPOSAL_SENT
+            unit.cz_doc_id = doc_id or None
+            unit.cz_doc_error = None
         db.session.commit()
-        doc_id = _extract_document_id(result)
-        documents.append({
-            "document_id": doc_id or "",
-            "units": len(group),
-            "status": _receipt_status(doc_id),
-        })
+        documents.append({"document_id": doc_id, "units": len(group)})
 
     if not documents:
         return jsonify({"success": False, "error": "; ".join(errors)}), 400
@@ -653,18 +662,17 @@ def _extract_document_id(result):
     return doc_id or result.get("value") or result.get("document_id")
 
 
-def _receipt_status(doc_id):
-    """Статус созданного документа в ЧЗ или None, если его не удалось получить."""
-    if not doc_id:
-        return None
-    try:
-        from app.cz_api import check_document_status_by_id
-        result = check_document_status_by_id(doc_id)
-        if result.get("success"):
-            return {k: result["data"].get(k) for k in ("status", "errors", "eliminationReason")}
-    except Exception as e:
-        logging.debug(f"Failed to check doc status: {e}")
-    return None
+@import_export_bp.route("/cz/receipt/refresh", methods=["POST"])
+def refresh_receipts_route():
+    """
+    Узнаёт у ЧЗ результат по отправленным отчётам.
+
+    Тело запроса: {"unit_ids": [1, 2]}; без unit_ids — по всем отправленным.
+    Returns: {"confirmed": 1, "rejected": 1, "pending": 0, "rejections": [...], "errors": [...]}
+    """
+    from app.receipts import refresh_receipts
+    data = request.get_json(silent=True) or {}
+    return jsonify(refresh_receipts(data.get("unit_ids")))
 
 
 @import_export_bp.route("/cz/export/disposal-csv", methods=["GET"])
@@ -867,6 +875,7 @@ def disposal_by_ids():
             "disposal_doc_type": u.disposal_doc_type or "",
             "disposal_reason": u.disposal_reason or "",
             "buyer_inn": u.buyer_inn or "",
+            "disposal_status": u.disposal_status or 0,
         })
     
     return jsonify({"units": result})
