@@ -564,138 +564,107 @@ def check_document_status():
 @import_export_bp.route("/cz/receipt/create", methods=["POST"])
 def create_receipt_document_route():
     """
-    Создает документ LK_RECEIPT (вывод из оборота) для выбранных единиц через API.
-    
-    Тело запроса:
-    {
-        "unit_ids": [1, 2, 3],
-        "document_format": "MANUAL"
-    }
-    
+    Выводит выбранные единицы из оборота через API (документы LK_RECEIPT).
+
+    Тело запроса: {"unit_ids": [1, 2, 3]}
+    Единицы с разными причинами, документами или покупателями уходят отдельными документами.
+
     Returns:
     {
-        "success": true,
-        "document_id": "...",
-        "units_processed": 3
+        "success": true,              # все документы приняты
+        "units_processed": 3,
+        "documents": [{"document_id": "...", "units": 3, "status": {...}}],
+        "errors": []
     }
     """
     data = request.get_json()
     if not data:
         return jsonify({"error": "Нет данных в запросе"}), 400
-    
-    from app.cz_api import create_receipt_document, reset_token
-    from sqlalchemy.orm import joinedload
-    
-    unit_ids = data.get("unit_ids", [])
-    if not unit_ids or len(unit_ids) == 0:
-        return jsonify({"error": "Не указаны ID единиц"}), 400
-    
-    document_format = data.get("document_format", "MANUAL").upper()
-    
-    # Получаем коды ЧЗ и данные из выбранных единиц
-    units_query = Unit.query.options(joinedload(Unit.sku)).filter(
-        Unit.id.in_(unit_ids)
+
+    from app.cz_api import (
+        create_receipt_document, group_receipt_units, validate_receipt_unit, reset_token
     )
-    
-    cz_codes = []
-    unit_data_list = []  # Список данных по каждой единице
-    
-    for u in units_query:
-        if u.cz_code:
-            cz_codes.append(u.cz_code)
-        # Данные для документа
-        unit_doc_data = {
-            "disposal_type": u.disposal_type,
-            "disposal_reason": u.disposal_reason,
-            "disposal_doc_type": u.disposal_doc_type or "other",
-            "disposal_doc_name": u.disposal_doc_name or "",
-            "disposal_doc_number": u.disposal_doc_number or "",
-            "disposal_doc_date": u.disposal_doc_date or "",
-            "disposal_address": u.disposal_address or "",
-            "disposal_fias_id": u.disposal_fias_id or "",
-            "disposal_price": u.disposal_price,
-            "buyer_inn": u.buyer_inn or "",
-        }
-        unit_data_list.append(unit_doc_data)
-    
-    if not cz_codes:
-        return jsonify({"error": "У выбранных единиц нет кодов ЧЗ"}), 400
-    
-    try:
-        # Передаем данные любой единицы (все должны быть аналогичны для одного заказа)
-        unit_data = unit_data_list[0] if unit_data_list else None
-        
-        result = create_receipt_document(
-            cz_codes=cz_codes,
-            document_format=document_format,
-            unit_data=unit_data
-        )
-        
-        if result.get("success"):
-            # Обновляем статус отчета для единиц - сначала "Отправлено в ЧЗ" (2)
-            for u in units_query:
-                u.disposal_status = 2  # Отправлено в ЧЗ
-            try:
-                db.session.commit()
-            except Exception:
-                pass
-            
-            # Пытаемся получить ID документа из ответа
-            doc_id = None
-            data = result.get("data")
-            logging.debug(f"[disposal] raw API response: {result}")
-            if isinstance(data, dict):
-                doc_id = (data.get("documentId") or data.get("number") or
-                          data.get("value") or data.get("id") or data.get("document_id"))
-                # Если нашли вложенный документ
-                if not doc_id and "data" in data:
-                    nested = data["data"]
-                    if isinstance(nested, dict):
-                        doc_id = nested.get("documentId") or nested.get("number") or nested.get("value")
-                    elif isinstance(nested, str):
-                        doc_id = nested
-            elif isinstance(data, str):
-                doc_id = data
-            # Также проверяем корневой уровень
-            if not doc_id and isinstance(result, dict):
-                doc_id = result.get("value") or result.get("document_id")
-            logging.debug(f"[disposal] extracted doc_id: {doc_id}")
-            
-            document_status_info = None
-            if doc_id:
-                try:
-                    from app.cz_api import check_document_status_by_id, get_document_type_code
-                    from app.utils import load_settings, get_product_group_code
-                    s = load_settings()
-                    product_group_id = s.get("product_group", "27")
-                    pg = get_product_group_code(product_group_id)
-                    status_result = check_document_status_by_id(doc_id, pg=pg)
-                    if status_result.get("success"):
-                        document_status_info = {
-                            "status": status_result["data"].get("status"),
-                            "errors": status_result["data"].get("errors"),
-                            "eliminationReason": status_result["data"].get("eliminationReason")
-                        }
-                except Exception as e:
-                    logging.debug(f"Failed to check doc status: {e}")
-            
-            return jsonify({
-                "success": True,
-                "document_id": doc_id or "",
-                "cz_codes": cz_codes[:50],
-                "units_processed": len(cz_codes),
-                "document_status_info": document_status_info
-            })
-        else:
+    from sqlalchemy.orm import joinedload
+
+    unit_ids = data.get("unit_ids", [])
+    if not unit_ids:
+        return jsonify({"error": "Не указаны ID единиц"}), 400
+
+    units = {
+        u.id: u for u in Unit.query.options(
+            joinedload(Unit.sku), joinedload(Unit.warehouse)
+        ).filter(Unit.id.in_(unit_ids))
+    }
+    unit_dicts = [u.to_dict() for u in units.values()]
+    if not unit_dicts:
+        return jsonify({"error": "Единицы не найдены"}), 404
+
+    problems = [f"#{u['id']}: {msg}" for u in unit_dicts if (msg := validate_receipt_unit(u))]
+    if problems:
+        more = f" и ещё {len(problems) - 10}" if len(problems) > 10 else ""
+        return jsonify({"error": "Отправка отменена. " + "; ".join(problems[:10]) + more}), 400
+
+    documents, errors = [], []
+    for group in group_receipt_units(unit_dicts):
+        label = f"{group[0]['disposal_doc_name'] or group[0]['disposal_doc_number'] or 'без номера'} ({len(group)} ед.)"
+        try:
+            result = create_receipt_document(group)
+        except Exception as e:
+            result = {"success": False, "error_message": str(e)}
+        if not result.get("success"):
             reset_token()  # Сбрасываем токен при ошибке
-            return jsonify({
-                "success": False,
-                "error_code": result.get("error_code"),
-                "error_message": result.get("error_message")
-            }), 400
-            
+            errors.append(f"{label}: {result.get('error_message') or 'неизвестная ошибка'}")
+            continue
+        # Сохраняем сразу: следующий документ может не пройти
+        for u in group:
+            units[u["id"]].disposal_status = 2
+        db.session.commit()
+        doc_id = _extract_document_id(result)
+        documents.append({
+            "document_id": doc_id or "",
+            "units": len(group),
+            "status": _receipt_status(doc_id),
+        })
+
+    if not documents:
+        return jsonify({"success": False, "error": "; ".join(errors)}), 400
+    return jsonify({
+        "success": not errors,
+        "units_processed": sum(d["units"] for d in documents),
+        "documents": documents,
+        "errors": errors,
+    })
+
+
+def _extract_document_id(result):
+    """ID документа из ответа ЧЗ (формат ответа отличается от случая к случаю)."""
+    data = result.get("data")
+    doc_id = None
+    if isinstance(data, dict):
+        doc_id = (data.get("documentId") or data.get("number") or
+                  data.get("value") or data.get("id") or data.get("document_id"))
+        nested = data.get("data")
+        if not doc_id and isinstance(nested, dict):
+            doc_id = nested.get("documentId") or nested.get("number") or nested.get("value")
+        elif not doc_id and isinstance(nested, str):
+            doc_id = nested
+    elif isinstance(data, str):
+        doc_id = data
+    return doc_id or result.get("value") or result.get("document_id")
+
+
+def _receipt_status(doc_id):
+    """Статус созданного документа в ЧЗ или None, если его не удалось получить."""
+    if not doc_id:
+        return None
+    try:
+        from app.cz_api import check_document_status_by_id
+        result = check_document_status_by_id(doc_id)
+        if result.get("success"):
+            return {k: result["data"].get(k) for k in ("status", "errors", "eliminationReason")}
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        logging.debug(f"Failed to check doc status: {e}")
+    return None
 
 
 @import_export_bp.route("/cz/export/disposal-csv", methods=["GET"])
@@ -895,6 +864,7 @@ def disposal_by_ids():
             "disposal_doc_number": u.disposal_doc_number or "",
             "disposal_doc_date": u.disposal_doc_date or "",
             "disposal_doc_name": u.disposal_doc_name or "",
+            "disposal_doc_type": u.disposal_doc_type or "",
             "disposal_reason": u.disposal_reason or "",
             "buyer_inn": u.buyer_inn or "",
         })

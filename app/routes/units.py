@@ -683,11 +683,14 @@ def quick_sell():
         unit.disposal_doc_type = (data.get("disposal_doc_type") or "прочее").strip()
         unit.disposal_doc_name = f"Заказ {order_number}" if order_number else ""
     else:
-        unit.disposal_doc_type = "прочее"
-        unit.disposal_doc_name = f"УПД {order_number}" if order_number else ""
+        doc_type = (data.get("disposal_doc_type") or "УПД").strip()
+        doc_name = (data.get("disposal_doc_name") or "").strip()
+        unit.disposal_doc_type = doc_type
+        # Своё наименование — для вида «прочее»; у остальных оно только для показа в таблице
+        unit.disposal_doc_name = doc_name or (f"{doc_type} {order_number}" if order_number else "")
 
     unit.disposal_doc_number = order_number or ""
-    unit.disposal_doc_date = unit.sold_date
+    unit.disposal_doc_date = (data.get("disposal_doc_date") or "").strip() or unit.sold_date
     if disposal_price:
         unit.disposal_price = float(disposal_price)
 

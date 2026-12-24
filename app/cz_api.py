@@ -558,36 +558,116 @@ def export_units_for_disposal(units: list) -> dict:
     }
 
 
-def create_receipt_document(
-    cz_codes: list,
-    thumbprint: str = None,
-    pg: str = None,
-    document_format: str = "MANUAL",
-    unit_data: dict = None
-) -> dict:
+# Причина в приложении -> код справочника «Причины выбытия» (поле action в LK_RECEIPT)
+RECEIPT_ACTIONS = {
+    "remote_sale": "DISTANCE",
+    "own_needs": "OWN_USE",
+    "production": "PRODUCTION_USE",
+    "gratuitous_transfer": "DONATION",
+}
+
+# Вид документа в приложении -> document_type в LK_RECEIPT.
+# Остальные виды (акт приёма-передачи, чек) ЧЗ здесь не принимает: идут как OTHER с наименованием.
+RECEIPT_DOC_TYPES = {
+    "УПД": "UTD",
+    "товарная накладная": "CONSIGNMENT_NOTE",
+}
+
+
+def _receipt_doc_type(unit: dict) -> str:
+    # Дистанционная продажа всегда подаётся с видом «Прочее» (Заказ N)
+    if (unit.get("disposal_reason") or "remote_sale") == "remote_sale":
+        return "OTHER"
+    return RECEIPT_DOC_TYPES.get(unit.get("disposal_doc_type"), "OTHER")
+
+
+def validate_receipt_unit(unit: dict) -> str:
+    """Почему единицу нельзя вывести из оборота через API; пустая строка — можно."""
+    reason = unit.get("disposal_reason") or "remote_sale"
+    if reason not in RECEIPT_ACTIONS:
+        return "эта причина подаётся вручную через ЛК ЧЗ"
+    if not unit.get("cz_code"):
+        return "нет кода ЧЗ"
+    if reason == "remote_sale":
+        return ""
+    if reason == "gratuitous_transfer" and not unit.get("buyer_inn"):
+        return "для безвозмездной передачи обязателен ИНН покупателя"
+    if not unit.get("disposal_doc_number") or not unit.get("disposal_doc_date"):
+        return "не указаны номер и дата документа"
+    if _receipt_doc_type(unit) == "OTHER" and not unit.get("disposal_doc_name"):
+        return "для вида документа «Прочее» нужно наименование"
+    return ""
+
+
+def group_receipt_units(units: list) -> list:
+    """Делит единицы на документы: в одном LK_RECEIPT причина, документ, ИНН и адрес общие."""
+    groups = {}
+    for u in units:
+        key = (
+            u.get("disposal_reason") or "remote_sale", _receipt_doc_type(u),
+            u.get("disposal_doc_number") or "", u.get("disposal_doc_date") or "",
+            u.get("disposal_doc_name") or "", u.get("buyer_inn") or "",
+            u.get("disposal_fias_id") or "",
+        )
+        groups.setdefault(key, []).append(u)
+    return list(groups.values())
+
+
+def build_receipt_document(units: list, inn: str, default_fias_id: str = "") -> dict:
+    """Тело документа LK_RECEIPT для единиц одной группы (см. group_receipt_units)."""
+    from app.utils import GS, FNC1
+
+    first = units[0]
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    document_type = _receipt_doc_type(first)
+    number = first.get("disposal_doc_number") or ""
+    date = first.get("disposal_doc_date") or today
+    # Наименование допустимо только для вида «Прочее», иначе ЧЗ вернёт ошибку 44
+    custom_name = (
+        {"primary_document_custom_name": first.get("disposal_doc_name") or ""}
+        if document_type == "OTHER" else {}
+    )
+
+    doc = {
+        "inn": inn,
+        "action": RECEIPT_ACTIONS[first.get("disposal_reason") or "remote_sale"],
+        "action_date": today,
+        "withdrawal_type_other": "",
+        "document_type": document_type,
+        "document_number": number,
+        "document_date": date,
+        **custom_name,
+    }
+    fias_id = first.get("disposal_fias_id") or default_fias_id
+    if fias_id:
+        doc["fias_id"] = fias_id
+    if first.get("buyer_inn"):
+        doc["buyer_inn"] = first["buyer_inn"]
+    doc["products"] = [
+        {
+            # КИ без криптохвоста
+            "cis": u["cz_code"].split(GS)[0].lstrip(FNC1),
+            "product_cost": round((u.get("disposal_price") or 0) * 100),  # копейки
+            "primary_document_type": document_type,
+            "primary_document_number": number,
+            "primary_document_date": date,
+            **custom_name,
+        } for u in units
+    ]
+    return doc
+
+
+def create_receipt_document(units: list, thumbprint: str = None, pg: str = None) -> dict:
     """
-    Создает документ LK_RECEIPT (вывод из оборота) для указанных кодов ЧЗ.
-    
+    Создает документ LK_RECEIPT (вывод из оборота) для единиц одной группы.
+
     Args:
-        cz_codes: Список кодов ЧЗ для вывода из оборота
+        units: Список словарей Unit.to_dict() с общими причиной и документом
         thumbprint: Отпечаток сертификата ЭЦП
         pg: Код товарной группы (например, 'toys', 'lp')
-        document_format: Формат документа ('MANUAL')
-        unit_data: Данные единицы для заполнения документа:
-            {
-                "disposal_type": "shipment",
-                "disposal_reason": "remote_sale",
-                "disposal_doc_type": "other",
-                "disposal_doc_name": "Заказ ...",
-                "disposal_doc_number": "...",
-                "disposal_doc_date": "2024-01-15",
-                "disposal_address": "...",
-                "disposal_fias_id": "...",
-                "disposal_price": 5504.0
-            }
-        
+
     Returns:
-        dict: Результат с id документа或 сообщением об ошибке
+        dict: Результат с id документа или сообщением об ошибке
     """
     s = load_settings()
     if not thumbprint:
@@ -606,84 +686,9 @@ def create_receipt_document(
     base_url = _get_base_url()
     
     # Формируем JSON документ (LK_RECEIPT)
-    inn = s.get("cz_inn", "")
-    fias_id = s.get("default_disposal_fias_id", "")
-    
-    action = "DISTANCE"
-    withdrawal_type_other = ""
-    document_type = "OTHER"
-    
-    logging.debug(f"Creating LK_RECEIPT with INN: {inn}, FIAS: {fias_id}")
-    
-    # Генерируем номер документа
-    doc_number = f"ВЫВОД-{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
-    
-    from app.utils import GS, FNC1
-    
-    # Извлекаем КИ (без криптохвоста) из полных кодов ЧЗ
-    cis_codes = []
-    for code in cz_codes:
-        parts = code.split(GS)
-        first_part = parts[0] if parts else ""
-        cis_code = first_part.lstrip(FNC1)
-        cis_codes.append(cis_code)
-    
-    product_data = {
-        "inn": inn,
-        "action": action,
-        "action_date": datetime.utcnow().strftime("%Y-%m-%d"),
-        "withdrawal_type_other": withdrawal_type_other,
-        "document_type": document_type or (unit_data.get("disposal_doc_type") if unit_data else "OTHER"),
-        "document_number": (unit_data.get("disposal_doc_number") or "") if unit_data else doc_number,
-        "document_date": (unit_data.get("disposal_doc_date") or datetime.utcnow().strftime("%Y-%m-%d")) if unit_data else datetime.utcnow().strftime("%Y-%m-%d"),
-        "primary_document_custom_name": (unit_data.get("disposal_doc_name") or "") if unit_data else "",
-        "products": [
-            {"cis": code, "unit_price_in_kopeks": 0} for code in cis_codes
-        ]
-    }
-    
-    # Применяем данные из unit_data если есть
-    if unit_data:
-        doc_number_from_unit = unit_data.get("disposal_doc_number")
-        if doc_number_from_unit:
-            product_data["document_number"] = doc_number_from_unit
-        
-        doc_date_from_unit = unit_data.get("disposal_doc_date")
-        if doc_date_from_unit:
-            product_data["document_date"] = doc_date_from_unit
-        
-        doc_name_from_unit = unit_data.get("disposal_doc_name")
-        if doc_name_from_unit:
-            product_data["primary_document_custom_name"] = doc_name_from_unit
-    
-    # Добавляем fias_id если есть вunit_data или в настройках
-    fias_id_to_use = (unit_data or {}).get("disposal_fias_id") or fias_id
-    if fias_id_to_use:
-        product_data["fias_id"] = fias_id_to_use
-
-    # Добавляем ИНН покупателя если есть
-    buyer_inn = (unit_data or {}).get("buyer_inn")
-    if buyer_inn:
-        product_data["buyer_inn"] = buyer_inn
-    
-    # Определяем цену - берем из unit_data или используем 0
-    price_kopeks = 0
-    if unit_data:
-        disposal_price = unit_data.get("disposal_price", 0)
-        if disposal_price and isinstance(disposal_price, (int, float)):
-            price_kopeks = int(disposal_price * 100)  # рубли в копейки
-    
-    # Обновляем products с ценой и другими полями
-    product_data["products"] = [
-        {
-            "cis": code,
-            "product_cost": price_kopeks,
-            "primary_document_type": document_type or (unit_data.get("disposal_doc_type") if unit_data else "OTHER"),
-            "primary_document_number": (unit_data or {}).get("disposal_doc_number") or "",
-            "primary_document_date": (unit_data or {}).get("disposal_doc_date") or datetime.utcnow().strftime("%Y-%m-%d"),
-            "primary_document_custom_name": (unit_data or {}).get("disposal_doc_name") or ""
-        } for code in cis_codes
-    ]
+    product_data = build_receipt_document(
+        units, s.get("cz_inn", ""), s.get("default_disposal_fias_id", "")
+    )
     
     doc_json = json.dumps(product_data, ensure_ascii=False, separators=(",", ":"))
     

@@ -81,6 +81,8 @@ const DISPOSAL_REASONS = {
 const DISPOSAL_REASONS_NO_DOCS = ["loss","destruction","utilization","market_recall"];
 const DISPOSAL_STATUSES = ["Не начато","Отправлено в ЧЗ","Подтверждено ЧЗ"];
 const REQUIRES_INN = ["own_needs","production","gratuitous_transfer"];
+// Причины, по которым вывод из оборота отправляется через API; остальные — вручную в ЛК ЧЗ
+const API_DISPOSAL_REASONS = ["remote_sale","own_needs","production","gratuitous_transfer"];
 const REASON_DOC_PREFIX = {
   "remote_sale": "Заказ",
   "own_needs": "УПД",
@@ -1304,6 +1306,8 @@ function onReasonChange() {
   } else {
     orderInput.placeholder = '№ передаточного документа';
   }
+  document.getElementById('qs-doc-fields').classList.toggle('d-none', reason === 'remote_sale');
+  onDocTypeChange();
   if (REQUIRES_INN.includes(reason)) {
     innInput.disabled = false;
     innInput.required = true;
@@ -1323,6 +1327,11 @@ function onReasonChange() {
     _innValid = true;
   }
   updateSubmitBtn();
+}
+
+function onDocTypeChange() {
+  const isOther = document.getElementById('qs-doc-type').value === 'прочее';
+  document.getElementById('qs-doc-name-col').classList.toggle('d-none', !isOther);
 }
 
 function onInnInput() {
@@ -1685,6 +1694,15 @@ async function submitCart() {
   const reason = document.getElementById('qs-reason').value;
   const buyerInn = document.getElementById('qs-buyer-inn').value.trim();
   const resultDiv = document.getElementById('qs-result');
+  const docFields = {};
+  if (reason !== 'remote_sale') {
+    docFields.disposal_doc_type = document.getElementById('qs-doc-type').value;
+    docFields.disposal_doc_date = document.getElementById('qs-doc-date').value;
+    if (docFields.disposal_doc_type === 'прочее') {
+      docFields.disposal_doc_name = document.getElementById('qs-doc-name').value.trim();
+      if (!docFields.disposal_doc_name) { toast('Укажите наименование документа', 'error'); return; }
+    }
+  }
 
   if (!orderNumber) { toast('Введите номер заказа', 'error'); return; }
   if (!targetWh) { toast('Выберите склад', 'error'); return; }
@@ -1708,7 +1726,7 @@ async function submitCart() {
   for (const item of items) {
     try {
       if (item.has_marking) {
-        const payload = { cz_code: item.cz_code };
+        const payload = { cz_code: item.cz_code, ...docFields };
         if (targetWh) payload.target_warehouse_id = targetWh;
         if (orderNumber) payload.order_number = orderNumber;
         if (item.price) payload.disposal_price = item.price;
@@ -1748,6 +1766,9 @@ async function submitCart() {
   document.getElementById('qs-order').value = '';
   document.getElementById('qs-sell-date').value = '';
   document.getElementById('qs-reason').value = 'remote_sale';
+  document.getElementById('qs-doc-type').value = 'УПД';
+  document.getElementById('qs-doc-name').value = '';
+  document.getElementById('qs-doc-date').value = '';
   document.getElementById('qs-buyer-inn').value = '';
   document.getElementById('qs-add-code').value = '';
   document.getElementById('qs-add-price').value = '';
@@ -2360,141 +2381,79 @@ let pendingDisposalIds = [];
 let pendingDisposalData = [];
 
 async function exportDisposalReport() {
-  const tab = 'disposal';
-  const ids = [...selectedUnits[tab]];
+  const ids = [...selectedUnits.disposal];
   if (ids.length === 0) {
     toast('Выберите единицы для вывода из оборота', 'warning');
     return;
   }
 
-  // Загружаем данные для проверки причин
+  let units;
   try {
-    const r = await api(`/api/cz/disposal-by-ids?ids=${ids.join(',')}`);
-    if (r && r.units) {
-      const units = r.units;
-      // Проверяем причины - автоматический вывод только для remote_sale
-      const nonAutoUnits = units.filter(u => u.disposal_reason && u.disposal_reason !== 'remote_sale');
-      if (nonAutoUnits.length > 0) {
-        const reasons = nonAutoUnits.map(u => DISPOSAL_REASONS[u.disposal_reason] || u.disposal_reason).join(', ');
-        toast(`Для причин "${reasons}" вывод из оборота выполняется вручную через ЛК ЧЗ. Автоматически можно отправить только "Дистанционную продажу".`, 'warning', 5000);
-        // Фильтруем только автоматические
-        const autoUnits = units.filter(u => !u.disposal_reason || u.disposal_reason === 'remote_sale');
-        if (autoUnits.length === 0) {
-          toast('Нет единиц для автоматической отправки. Подайте отчёт вручную через ЛК ЧЗ.', 'info');
-          return;
-        }
-        pendingDisposalIds = autoUnits.map(u => u.id);
-        pendingDisposalData = autoUnits;
-        showDisposalPreview();
-      } else {
-        pendingDisposalIds = ids;
-        pendingDisposalData = units;
-        showDisposalPreview();
-      }
-    } else {
-      // Если API недоступен, показываем простое подтверждение
-      if (!confirm(`Создать документ вывода из оборота для ${ids.length} единиц?\n\n(Только для дистанционной продажи)`)) return;
-      const toastId = toast(`Отправка документов...`, 'info', 0);
-      try {
-        const r2 = await api('/api/cz/receipt/create', {
-          method: 'POST',
-          body: JSON.stringify({ unit_ids: ids, document_format: 'MANUAL' })
-        });
-        
-        if (r2 && r2.success) {
-          toast(`Отправлено: ${r2.units_processed} единиц. Document ID: ${r2.document_id || 'N/A'}`, 'success');
-          renderDisposal();
-        } else {
-          const error = r2?.error_message || r2?.message || 'Ошибка при создании документа';
-          toast(error, 'error');
-        }
-      } catch (e) {
-        toast(`Ошибка: ${e.message}`, 'error');
-      }
-    }
+    units = (await api(`/api/cz/disposal-by-ids?ids=${ids.join(',')}`)).units;
   } catch (e) {
-    if (!confirm(`Создать документ вывода из оборота для ${ids.length} единиц?\n\nПредпросмотр недоступен.`)) return;
-    try {
-      const r = await api('/api/cz/receipt/create', {
-        method: 'POST',
-        body: JSON.stringify({ unit_ids: ids, document_format: 'MANUAL' })
-      });
-      
-      if (r && r.success) {
-        toast(`Отправлено: ${r.units_processed} единиц. Document ID: ${r.document_id || 'N/A'}`, 'success');
-        renderDisposal();
-      } else {
-        const error = r?.error_message || r?.message || 'Ошибка при создании документа';
-        toast(error, 'error');
-      }
-    } catch (e) {
-      toast(`Ошибка: ${e.message}`, 'error');
-    }
+    toast(`Не удалось загрузить данные единиц: ${e.message}`, 'error');
+    return;
   }
+
+  const isApi = u => !u.disposal_reason || API_DISPOSAL_REASONS.includes(u.disposal_reason);
+  const manual = units.filter(u => !isApi(u));
+  if (manual.length > 0) {
+    const reasons = [...new Set(manual.map(u => DISPOSAL_REASONS[u.disposal_reason] || u.disposal_reason))].join(', ');
+    toast(`Не будут отправлены ${manual.length} ед. (${reasons}): подайте отчёт вручную через ЛК ЧЗ`, 'warning');
+  }
+  pendingDisposalData = units.filter(isApi);
+  pendingDisposalIds = pendingDisposalData.map(u => u.id);
+  showDisposalPreview();
 }
- 
+
 function showDisposalPreview() {
   if (!pendingDisposalData.length) return;
-  
+
   document.getElementById('disposal-count').textContent = pendingDisposalData.length;
-  
-  const tbody = document.getElementById('disposal-preview-body');
-  tbody.innerHTML = '';
-  
-  let prevAddress = '';
-  pendingDisposalData.forEach(u => {
+  document.getElementById('disposal-preview-body').innerHTML = pendingDisposalData.map(u => {
     // Извлекаем КИ из полного кода (до GS)
     const fullCz = u.cz_code || '';
-    const ki = fullCz ? (fullCz.split('\u001d')[0] || '').replace(/\xe8/, '') : '';
-    
-    tbody.innerHTML += `<tr>
-      <td class="font-monospace" style="max-width:250px" title="${esc(fullCz)}">${esc(ki)}</td>
-      <td>${(u.disposal_price || 0).toFixed(2)} ₽</td>
-      <td>${esc(u.disposal_doc_number || '')}</td>
+    const ki = (fullCz.split('\u001d')[0] || '').replace(/\xe8/, '');
+    const reason = u.disposal_reason || 'remote_sale';
+    const doc = [reason === 'remote_sale' ? 'прочее' : u.disposal_doc_type, u.disposal_doc_number].filter(Boolean).join(' № ');
+    return `<tr>
+      <td class="font-monospace text-break" style="max-width:250px" title="${esc(fullCz)}">${esc(ki)}</td>
+      <td>${esc(DISPOSAL_REASONS[reason] || reason)}</td>
+      <td>${esc(doc)}${u.disposal_doc_date ? ` от ${fmtDate(u.disposal_doc_date)}` : ''}</td>
+      <td>${esc(u.buyer_inn || '—')}</td>
+      <td class="text-nowrap">${(u.disposal_price || 0).toFixed(2)} ₽</td>
     </tr>`;
-    
-    // Запоминаем адрес (одинаковый для всех единиц)
-    if (!prevAddress && u.disposal_address) {
-      prevAddress = u.disposal_address;
-      document.getElementById('disposal-address').textContent = esc(u.disposal_address || '—');
-    }
-  });
-  
-  const modalEl = document.getElementById('disposal-confirm-modal');
-  new bootstrap.Modal(modalEl).show();
+  }).join('');
+  const withAddress = pendingDisposalData.find(u => u.disposal_address);
+  document.getElementById('disposal-address').textContent = withAddress ? withAddress.disposal_address : '—';
+  document.getElementById('disposal-edo-warning').classList.toggle('d-none',
+    !pendingDisposalData.some(u => u.disposal_reason && u.disposal_reason !== 'remote_sale'));
+
+  bootstrap.Modal.getOrCreateInstance(document.getElementById('disposal-confirm-modal')).show();
 }
 
 async function confirmDisposalSubmit() {
   if (pendingDisposalIds.length === 0) return;
-  
+
   const ids = pendingDisposalIds;
   pendingDisposalIds = [];
   pendingDisposalData = [];
-  
-  // Закрываем модальное окно
-  document.getElementById('disposal-confirm-modal').classList.remove('show');
-  document.body.style.overflow = '';
-  
-  const toastId = toast(`Отправка документов...`, 'info', 0);
+  bootstrap.Modal.getInstance(document.getElementById('disposal-confirm-modal')).hide();
+
+  toast('Отправка документов...', 'info');
   try {
-    const r = await api('/api/cz/receipt/create', {
-      method: 'POST',
-      body: JSON.stringify({ unit_ids: ids, document_format: 'MANUAL' })
-    });
-    
-    if (r && r.success) {
-      toast(`Отправлено: ${r.units_processed} единиц. Document ID: ${r.document_id || 'N/A'}`, 'success');
-      renderDisposal();
+    const r = await api('/api/cz/receipt/create', { method: 'POST', body: JSON.stringify({ unit_ids: ids }) });
+    const docIds = r.documents.map(d => d.document_id || 'N/A').join(', ');
+    if (r.success) {
+      toast(`Отправлено: ${r.units_processed} ед., документов: ${r.documents.length}. ID: ${docIds}`, 'success');
+      clearSelection('disposal');
     } else {
-      const error = r?.error_message || r?.message || 'Ошибка при создании документа';
-      if (r?.document_status_info) {
-        error += `\nСтатус: ${JSON.stringify(r.document_status_info, null, 2)}`;
-      }
-      toast(error, 'error');
+      alert(`Отправлено ${r.units_processed} из ${ids.length} ед. (ID: ${docIds}).\n\nНе отправлено:\n${r.errors.join('\n')}`);
     }
   } catch (e) {
-    toast(`Ошибка: ${e.message}`, 'error');
+    alert(`Вывод из оборота не отправлен.\n\n${e.message}`);
   }
+  renderDisposal();
 }
 
 function openDatePicker(textId) {
